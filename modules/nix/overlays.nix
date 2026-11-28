@@ -21,6 +21,9 @@ in {
 
       displaylink = keepLocal prev.displaylink;
 
+      # home-manager wraps the unstable obs-studio with this, so it must match obs 33's plugin layout
+      wrapOBS = final.unstable.wrapOBS;
+
       # Blender with the python deps blender addons need
       blender = final.callPackage ../../pkgs/blender.nix {blender = prev.blender;};
 
@@ -45,8 +48,6 @@ in {
     # When applied, the unstable nixpkgs set (declared in the flake inputs) will
     # be accessible through 'pkgs.unstable'
     unstable-packages = final: _prev: {
-      glibc242 = inputs.nixpkgs-glibc242.legacyPackages.${final.stdenv.hostPlatform.system};
-
       unstable = import inputs.nixpkgs-unstable {
         system = final.stdenv.hostPlatform.system;
         config.allowUnfree = true;
@@ -78,13 +79,6 @@ in {
                 '';
             }));
             steam-unwrapped = keepLocal uprev.steam-unwrapped;
-            # cargo-setup-hook forces system libs for -sys crates; fixed on nixpkgs master, drop once it lands
-            codex = uprev.codex.overrideAttrs (old: {
-              buildInputs = (old.buildInputs or []) ++ (with uprev; [aws-lc oniguruma sqlite zstd]);
-            });
-            alcom = uprev.alcom.overrideAttrs (old: {
-              buildInputs = (old.buildInputs or []) ++ [uprev.aws-lc];
-            });
           })
         ];
       };

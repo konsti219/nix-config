@@ -36,7 +36,7 @@
       # Logging
       # =======
 
-      services.journald.rateLimitBurst = 1000;
+      services.journald.settings.Journal.RateLimitBurst = 1000;
 
       # ============
       # Nix Settings

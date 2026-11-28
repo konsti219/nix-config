@@ -37,19 +37,6 @@
       # runs after `pnpm install`, so neither the plugin nor the vendored modules
       # are visible to the pinned pnpm hash.
       vencordWithBridge = upkgs.vencord.overrideAttrs (old: {
-        # Discord's rspack update breaks < 1.15.16; drop once nixpkgs catches up.
-        version = "1.15.16";
-        src = pkgs.fetchFromGitHub {
-          owner = "Vendicated";
-          repo = "Vencord";
-          tag = "v1.15.16";
-          hash = "sha256-aUJubLJpyLAZWiOezqFxPY6oVPgWVPQpajFqrJvrO9U=";
-        };
-        patches = [];
-        postPatch = "";
-        pnpmDeps = old.pnpmDeps.overrideAttrs {
-          outputHash = "sha256-HS8uZNepvDefjrsG3buVLFCVv7sHvazcwdpcT3EQ/78=";
-        };
         preBuild =
           (old.preBuild or "")
           + ''

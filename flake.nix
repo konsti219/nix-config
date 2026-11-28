@@ -2,15 +2,12 @@
   description = "NixOS config flake";
 
   inputs = {
-    # Stable 26.05 NixOS/nixpkgs
-    nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # Stable 26.11 NixOS/nixpkgs
+    nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     # Unstable NixOS/nixpkgs
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
     # nixpkgs-unstable.url = "github:NixOS/nixpkgs/master"; # Master branch: fastest updates, least cache
-
-    # Last unstable on glibc 2.42, for libs loaded into stable processes; drop once 26.11 is out
-    nixpkgs-glibc242.url = "github:NixOS/nixpkgs/4975466d324710c576dc11ad614684e6bd8cad8e";
 
     # Flake output framework
     flake-parts = {
@@ -29,13 +26,14 @@
 
     # Home Manger GitHub repo
     home-manager = {
-      url = "github:nix-community/home-manager/release-26.05";
+      # master until release-26.11 is branched
+      url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs-stable";
     };
 
     # lanzaboote (secure boot)
     lanzaboote = {
-      url = "github:nix-community/lanzaboote/v1.0.0";
+      url = "github:nix-community/lanzaboote/v1.2.0";
       inputs.nixpkgs.follows = "nixpkgs-stable";
     };
 

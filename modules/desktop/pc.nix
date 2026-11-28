@@ -65,12 +65,7 @@ in {
         #media-session.enable = true;
       };
 
-      hardware.graphics = {
-        enable = true;
-        # New mesa, but on stable's glibc so stable processes can still load it
-        package = pkgs.glibc242.mesa;
-        package32 = pkgs.glibc242.pkgsi686Linux.mesa;
-      };
+      hardware.graphics.enable = true;
 
       # OBS virtual camera (OBS itself is installed via home-manager)
       boot.extraModulePackages = [
