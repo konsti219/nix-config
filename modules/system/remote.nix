@@ -62,8 +62,10 @@ in {
     environment.systemPackages = [pkgs.sunshine];
 
     hardware.uinput.enable = true;
+    # Loaded at boot so the udev rule fires; the static /dev/uhid node is root-only and never autoloads it
+    boot.kernelModules = ["uhid"];
     services.udev.packages = [pkgs.sunshine];
-    # Sunshine ships no udev rules, so /dev/uinput access comes from hardware.uinput's group
+    # hardware.uinput's rule overrides Sunshine's group on /dev/uinput; input covers /dev/uhid (DS5/DS4/Switch pads)
     users.users.${mainUser}.extraGroups = ["input" "uinput"];
 
     services.avahi = {
