@@ -49,6 +49,8 @@ in {
       adapter_name = "/dev/dri/renderD128";
       # Only the initial output; Ctrl+Alt+Shift+F1/F2… switches mid-stream in KDE output priority order
       output_name = "DP-1";
+      # Emulate Xbox 360 so Wine exposes it as XInput instead of raw DualSense HID
+      gamepad = "x360";
       # Quitting from the tray exits cleanly, which Restart=on-failure won't bring back
       system_tray = "disabled";
       file_apps = "${apps}";
