@@ -36,6 +36,12 @@
       inputs.nixpkgs.follows = "nixpkgs-stable";
     };
 
+    # codex 0.177.4 from master (NixOS/nixpkgs#600896); drop once in nixos-unstable
+    nixpkgs-codex = {
+      url = "github:NixOS/nixpkgs/f703eb9ad19fcbb93e8f4df754e84fd6f33a70be";
+      flake = false;
+    };
+
     pipemeeter = {
       url = "github:konsti219/pipemeeter";
       inputs.nixpkgs.follows = "nixpkgs-unstable";

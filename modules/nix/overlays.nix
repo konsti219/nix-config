@@ -79,6 +79,7 @@ in {
                 '';
             }));
             steam-unwrapped = keepLocal uprev.steam-unwrapped;
+            codex = uprev.callPackage "${inputs.nixpkgs-codex}/pkgs/by-name/co/codex/package.nix" {};
           })
         ];
       };

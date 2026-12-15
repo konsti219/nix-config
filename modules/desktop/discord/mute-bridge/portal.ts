@@ -1,7 +1,7 @@
 // Minimal client for org.freedesktop.portal.GlobalShortcuts.
 //
 // Uses dbus-native's raw message API rather than its proxy/introspection
-// helpers: the portal's surface here is three method calls and two signals, and
+// helpers: the portal's surface here is a few method calls and two signals, and
 // going through raw messages keeps the exact D-Bus signatures visible at the
 // call sites.
 //
@@ -161,35 +161,25 @@ export async function connect(options: ConnectOptions): Promise<ShortcutsClient>
         const session: string = created.session_handle;
         if (!session) throw new Error("portal returned no session_handle");
 
-        // Bindings persist per app id across sessions, and KDE prompts on every
-        // BindShortcuts call for ids it doesn't already know. Binding only what
-        // is missing keeps the confirmation dialog to genuinely new shortcuts.
-        const listToken = nextToken("req");
-        let bound = shortcutIds(
-            await callRequest("ListShortcuts", "oa{sv}", [session, { handle_token: new Variant("s", listToken) }], listToken)
+        // Always bind: KDE only makes a session's shortcuts live on BindShortcuts,
+        // and only prompts for ids it doesn't already know.
+        const bindToken = nextToken("req");
+        const bound = shortcutIds(
+            await callRequest(
+                "BindShortcuts",
+                "oa(sa{sv})sa{sv}",
+                [
+                    session,
+                    // Deliberately no preferred_trigger: the bindings show up
+                    // unassigned in System Settings for manual assignment,
+                    // rather than grabbing a combination already in use.
+                    shortcuts.map(s => [s.id, { description: new Variant("s", s.description) }]),
+                    "", // no parent window
+                    { handle_token: new Variant("s", bindToken) }
+                ],
+                bindToken
+            )
         );
-
-        const missing = shortcuts.filter(s => !bound.includes(s.id));
-        if (missing.length > 0) {
-            log(`binding new shortcuts: ${missing.map(s => s.id).join(", ")}`);
-            const bindToken = nextToken("req");
-            bound = shortcutIds(
-                await callRequest(
-                    "BindShortcuts",
-                    "oa(sa{sv})sa{sv}",
-                    [
-                        session,
-                        // Deliberately no preferred_trigger: the bindings show up
-                        // unassigned in System Settings for manual assignment,
-                        // rather than grabbing a combination already in use.
-                        shortcuts.map(s => [s.id, { description: new Variant("s", s.description) }]),
-                        "", // no parent window
-                        { handle_token: new Variant("s", bindToken) }
-                    ],
-                    bindToken
-                )
-            );
-        }
 
         const onSignal = (msg: Message) => {
             if (msg.interface === SHORTCUTS_IFACE && msg.member === "Activated") {
