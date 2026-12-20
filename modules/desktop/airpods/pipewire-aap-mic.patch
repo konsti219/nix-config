@@ -1,0 +1,972 @@
+diff --git a/spa/plugins/bluez5/aap.c b/spa/plugins/bluez5/aap.c
+new file mode 100644
+index 0000000..8289a72
+--- /dev/null
++++ b/spa/plugins/bluez5/aap.c
+@@ -0,0 +1,674 @@
++/* Spa Bluez5 AirPods AAP microphone */
++/* SPDX-License-Identifier: MIT */
++
++/*
++ * H2 AirPods stream their microphone as AAC-ELD over Apple's accessory
++ * protocol (AAP, L2CAP PSM 0x1001, opcode 0x58), so A2DP playback keeps
++ * running.  This keeps an AAP session per device and exposes the mic as a
++ * transport that media-source reads directly from the AAP socket, as an
++ * extra source node in the A2DP profile.
++ */
++
++#include "config.h"
++
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/socket.h>
++
++#include <bluetooth/bluetooth.h>
++#include <bluetooth/l2cap.h>
++
++#include <fdk-aac/aacdecoder_lib.h>
++
++#include <spa/param/audio/format.h>
++#include <spa/param/audio/format-utils.h>
++#include <spa/support/log.h>
++#include <spa/support/loop.h>
++#include <spa/utils/result.h>
++#include <spa/utils/string.h>
++
++#include "defs.h"
++#include "media-codecs.h"
++#include "aap.h"
++
++SPA_LOG_TOPIC_DEFINE_STATIC(log_topic, "spa.bluez5.aap");
++#undef SPA_LOG_TOPIC_DEFAULT
++#define SPA_LOG_TOPIC_DEFAULT &log_topic
++
++#define AAP_PSM			0x1001
++#define APPLE_VENDOR_ID		0x004c
++
++#define CONNECT_DELAY_MS	1500
++#define RETRY_DELAY_MS		3000
++#define SETUP_TIMEOUT_MS	5000
++#define FEATURES_DELAY_MS	100
++#define MAX_CONNECT_TRIES	5
++#define MIC_CHECK_MS		1000
++#define MIC_FAST_TRIES		5
++#define MIC_SLOW_CHECK_MS	5000
++
++#define MIC_HEADER_SIZE		22
++#define MIC_RECORD_HEADER	5
++#define MIC_RATE		64000
++#define MIC_FRAME_SAMPLES	480
++/* Decoded speech sits around -35 dBFS; +12 dB like WPods */
++#define MIC_GAIN		4
++
++static const uint8_t pkt_handshake[] = {
++	0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
++static const uint8_t pkt_features[] = {
++	0x04, 0x00, 0x04, 0x00, 0x4d, 0x00, 0xff, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
++static const uint8_t pkt_notifications[] = {
++	0x04, 0x00, 0x04, 0x00, 0x0f, 0x00, 0xff, 0xff, 0xff, 0xff };
++static const uint8_t pkt_mic_start[] = {
++	0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x09, 0x00,
++	0x00, 0x01, 0x82, 0x00, 0x00, 0x00, 0x04, 0x96, 0x00 };
++static const uint8_t pkt_mic_stop[] = {
++	0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01 };
++
++/* ER AAC-ELD, 64 kHz, mono, 480-sample frames */
++static const uint8_t mic_asc[] = { 0xf8, 0xe4, 0x30, 0x00 };
++
++/* AirPods 4, 4 ANC, 5, Pro 2 (Lightning, USB-C), Pro 3 */
++static const uint16_t mic_products[] = { 0x2019, 0x201b, 0x2030, 0x2036, 0x2014, 0x2024, 0x2027 };
++
++enum aap_state {
++	AAP_IDLE,
++	AAP_CONNECTING,
++	AAP_HANDSHAKE,
++	AAP_FEATURES,
++	AAP_READY,
++};
++
++struct spa_bt_aap {
++	struct spa_bt_device *device;
++	struct spa_log *log;
++	struct spa_loop_utils *utils;
++	const struct spa_bt_aap_events *events;
++	void *data;
++
++	enum aap_state state;
++	int fd;
++	struct spa_source *io;
++	struct spa_source *timer;
++	struct spa_source *mic_timer;
++	bool timer_pending;
++	int tries;
++
++	struct spa_bt_transport *mic;
++	bool streaming;
++	int start_tries;
++	uint64_t checked_frames;
++	/* Written by the codec on the data loop */
++	uint64_t frames;
++};
++
++/* Handed to the codec through the transport configuration */
++struct mic_config {
++	uint64_t *frames;
++};
++
++/*
++ * Codec
++ */
++
++struct mic_codec {
++	HANDLE_AACDECODER dec;
++	uint64_t *frames;
++};
++
++static int mic_codec_enum_config(const struct media_codec *codec, uint32_t flags,
++		const void *caps, size_t caps_size, uint32_t id, uint32_t idx,
++		struct spa_pod_builder *b, struct spa_pod **param)
++{
++	struct spa_pod_frame f[1];
++	const uint32_t position[1] = { SPA_AUDIO_CHANNEL_MONO };
++
++	if (idx > 0)
++		return 0;
++
++	spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_Format, id);
++	spa_pod_builder_add(b,
++			SPA_FORMAT_mediaType,      SPA_POD_Id(SPA_MEDIA_TYPE_audio),
++			SPA_FORMAT_mediaSubtype,   SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
++			SPA_FORMAT_AUDIO_format,   SPA_POD_Id(SPA_AUDIO_FORMAT_S16),
++			SPA_FORMAT_AUDIO_rate,     SPA_POD_Int(MIC_RATE),
++			SPA_FORMAT_AUDIO_channels, SPA_POD_Int(1),
++			SPA_FORMAT_AUDIO_position, SPA_POD_Array(sizeof(uint32_t),
++					SPA_TYPE_Id, 1, position),
++			0);
++
++	*param = spa_pod_builder_pop(b, &f[0]);
++	return *param == NULL ? -EIO : 1;
++}
++
++static int mic_codec_validate_config(const struct media_codec *codec, uint32_t flags,
++		const void *caps, size_t caps_size, struct spa_audio_info *info)
++{
++	spa_zero(*info);
++	info->media_type = SPA_MEDIA_TYPE_audio;
++	info->media_subtype = SPA_MEDIA_SUBTYPE_raw;
++	info->info.raw.format = SPA_AUDIO_FORMAT_S16;
++	info->info.raw.rate = MIC_RATE;
++	info->info.raw.channels = 1;
++	info->info.raw.position[0] = SPA_AUDIO_CHANNEL_MONO;
++	return 0;
++}
++
++static void *mic_codec_init(const struct media_codec *codec, uint32_t flags,
++		void *config, size_t config_len, const struct spa_audio_info *info,
++		void *props, size_t mtu)
++{
++	struct mic_codec *this;
++	UCHAR *asc = (UCHAR *)mic_asc;
++	UINT asc_len = sizeof(mic_asc);
++
++	if (config == NULL || config_len != sizeof(struct mic_config)) {
++		errno = EINVAL;
++		return NULL;
++	}
++
++	this = calloc(1, sizeof(*this));
++	if (this == NULL)
++		return NULL;
++
++	this->frames = ((struct mic_config *)config)->frames;
++	this->dec = aacDecoder_Open(TT_MP4_RAW, 1);
++	if (this->dec == NULL || aacDecoder_ConfigRaw(this->dec, &asc, &asc_len) != AAC_DEC_OK) {
++		if (this->dec)
++			aacDecoder_Close(this->dec);
++		free(this);
++		errno = EIO;
++		return NULL;
++	}
++	return this;
++}
++
++static void mic_codec_deinit(void *data)
++{
++	struct mic_codec *this = data;
++
++	aacDecoder_Close(this->dec);
++	free(this);
++}
++
++static int mic_codec_start_decode(void *data,
++		const void *src, size_t src_size, uint16_t *seqnum, uint32_t *timestamp)
++{
++	const uint8_t *p = src;
++
++	/* Everything else on the AAP channel is control traffic */
++	if (src_size < MIC_HEADER_SIZE || p[0] != 0x04 || p[2] != 0x04 ||
++			p[4] != 0x58 || p[6] != 0x01 || p[7] != 0x00)
++		return -EINVAL;
++
++	if (timestamp)
++		*timestamp = 0;
++	return MIC_HEADER_SIZE;
++}
++
++static int mic_codec_decode(void *data,
++		const void *src, size_t src_size,
++		void *dst, size_t dst_size,
++		size_t *dst_out)
++{
++	struct mic_codec *this = data;
++	const uint8_t *p = src;
++	UCHAR *unit;
++	UINT unit_size, valid;
++	INT_PCM *pcm = dst;
++	CStreamInfo *si;
++	size_t len, i, n;
++
++	*dst_out = 0;
++
++	/* Records: u32 timestamp, u8 length, one access unit */
++	if (src_size < MIC_RECORD_HEADER)
++		return src_size;
++	len = p[4];
++	if (len == 0 || MIC_RECORD_HEADER + len > src_size)
++		return src_size;
++	if (dst_size <= MIC_FRAME_SAMPLES * sizeof(INT_PCM))
++		return 0;
++
++	unit = (UCHAR *)p + MIC_RECORD_HEADER;
++	unit_size = valid = len;
++	if (aacDecoder_Fill(this->dec, &unit, &unit_size, &valid) != AAC_DEC_OK ||
++			aacDecoder_DecodeFrame(this->dec, pcm, dst_size / sizeof(INT_PCM), 0) != AAC_DEC_OK)
++		return MIC_RECORD_HEADER + len;
++
++	si = aacDecoder_GetStreamInfo(this->dec);
++	n = (size_t)si->frameSize * si->numChannels;
++	for (i = 0; i < n; i++)
++		pcm[i] = SPA_CLAMP((int32_t)pcm[i] * MIC_GAIN, INT16_MIN, INT16_MAX);
++
++	__atomic_add_fetch(this->frames, 1, __ATOMIC_RELAXED);
++
++	*dst_out = n * sizeof(INT_PCM);
++	return MIC_RECORD_HEADER + len;
++}
++
++static const struct media_codec mic_codec = {
++	.id = SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD,
++	.kind = MEDIA_CODEC_A2DP,
++	.name = "aap_aac_eld",
++	.description = "AirPods mic (AAC-ELD)",
++	.enum_config = mic_codec_enum_config,
++	.validate_config = mic_codec_validate_config,
++	.init = mic_codec_init,
++	.deinit = mic_codec_deinit,
++	.start_decode = mic_codec_start_decode,
++	.decode = mic_codec_decode,
++};
++
++/*
++ * AAP session
++ */
++
++static void set_timer(struct spa_bt_aap *aap, struct spa_source *timer, uint64_t ms)
++{
++	struct timespec ts = {
++		.tv_sec = ms / 1000,
++		.tv_nsec = (ms % 1000) * SPA_NSEC_PER_MSEC,
++	};
++	spa_loop_utils_update_timer(aap->utils, timer, &ts, NULL, false);
++}
++
++static bool aap_wanted(struct spa_bt_aap *aap)
++{
++	struct spa_bt_device *d = aap->device;
++	/* Advertised, not connected: A2DP reconnects on codec switches */
++	return d->connected && d->adapter && (d->profiles & SPA_BT_PROFILE_A2DP_SINK);
++}
++
++static void aap_send(struct spa_bt_aap *aap, const uint8_t *data, size_t size)
++{
++	if (aap->fd < 0)
++		return;
++	if (send(aap->fd, data, size, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)size)
++		spa_log_warn(aap->log, "%p: send failed: %m", aap);
++}
++
++static void emit_mic_changed(struct spa_bt_aap *aap)
++{
++	if (aap->events && aap->events->mic_changed)
++		aap->events->mic_changed(aap->data);
++}
++
++static void mic_send_start(struct spa_bt_aap *aap)
++{
++	aap->start_tries++;
++	aap->checked_frames = __atomic_load_n(&aap->frames, __ATOMIC_RELAXED);
++	spa_log_info(aap->log, "%p: mic start (try %d)", aap, aap->start_tries);
++	aap_send(aap, pkt_mic_start, sizeof(pkt_mic_start));
++	set_timer(aap, aap->mic_timer, aap->start_tries < MIC_FAST_TRIES ? MIC_CHECK_MS : MIC_SLOW_CHECK_MS);
++}
++
++static void mic_timer_event(void *data, uint64_t expirations)
++{
++	struct spa_bt_aap *aap = data;
++	uint64_t frames = __atomic_load_n(&aap->frames, __ATOMIC_RELAXED);
++
++	if (!aap->streaming)
++		return;
++
++	/* START can be ignored, and the stream can stall: ask again */
++	if (frames == aap->checked_frames) {
++		mic_send_start(aap);
++		return;
++	}
++	aap->start_tries = 0;
++	aap->checked_frames = frames;
++	set_timer(aap, aap->mic_timer, MIC_CHECK_MS);
++}
++
++static int mic_acquire(void *data, bool optional)
++{
++	struct spa_bt_aap *aap = data;
++	struct spa_bt_transport *t = aap->mic;
++
++	if (t == NULL || aap->state != AAP_READY)
++		return -EIO;
++
++	/* media-source reads the socket while streaming */
++	spa_loop_utils_update_io(aap->utils, aap->io, 0);
++	t->fd = aap->fd;
++
++	aap->streaming = true;
++	aap->start_tries = 0;
++	mic_send_start(aap);
++
++	spa_bt_transport_set_state(t, SPA_BT_TRANSPORT_STATE_ACTIVE);
++	return 0;
++}
++
++static int mic_release(void *data)
++{
++	struct spa_bt_aap *aap = data;
++
++	if (aap->streaming) {
++		spa_log_info(aap->log, "%p: mic stop", aap);
++		aap->streaming = false;
++		set_timer(aap, aap->mic_timer, 0);
++		aap_send(aap, pkt_mic_stop, sizeof(pkt_mic_stop));
++	}
++	if (aap->mic) {
++		aap->mic->fd = -1;
++		spa_bt_transport_set_state(aap->mic, SPA_BT_TRANSPORT_STATE_IDLE);
++	}
++	if (aap->io)
++		spa_loop_utils_update_io(aap->utils, aap->io, SPA_IO_IN);
++	return 0;
++}
++
++static int mic_destroy(void *data)
++{
++	struct spa_bt_aap *aap = data;
++
++	/* The fd belongs to the AAP session; also hit on monitor teardown */
++	if (aap->mic) {
++		aap->mic->fd = -1;
++		aap->mic = NULL;
++	}
++	return 0;
++}
++
++static const struct spa_bt_transport_implementation mic_impl = {
++	SPA_VERSION_BT_TRANSPORT_IMPLEMENTATION,
++	.acquire = mic_acquire,
++	.release = mic_release,
++	.destroy = mic_destroy,
++};
++
++static int mic_create(struct spa_bt_aap *aap)
++{
++	struct spa_bt_device *d = aap->device;
++	struct spa_bt_transport *t;
++	struct mic_config *conf;
++	char *path;
++	int i;
++
++	path = spa_aprintf("%s/aap_mic", d->path);
++	conf = calloc(1, sizeof(*conf));
++	if (path == NULL || conf == NULL)
++		goto fail;
++
++	t = spa_bt_transport_create(d->monitor, path, 0);
++	if (t == NULL)
++		goto fail;
++
++	conf->frames = &aap->frames;
++	t->configuration = conf;
++	t->configuration_len = sizeof(*conf);
++	/* Not on the device's transport list, so profile lookups ignore it */
++	t->device = d;
++	spa_list_init(&t->device_link);
++	t->profile = SPA_BT_PROFILE_A2DP_SINK;
++	t->media_codec = &mic_codec;
++	t->n_channels = 1;
++	t->channels[0] = SPA_AUDIO_CHANNEL_MONO;
++	t->read_mtu = 1024;
++	t->write_mtu = 1024;
++	for (i = 0; i < SPA_BT_VOLUME_ID_TERM; i++)
++		t->volumes[i].volume = 1.0f;
++	spa_bt_transport_set_implementation(t, &mic_impl, aap);
++
++	aap->mic = t;
++	return 0;
++
++fail:
++	free(path);
++	free(conf);
++	return -ENOMEM;
++}
++
++static void mic_free(struct spa_bt_aap *aap, bool emit)
++{
++	struct spa_bt_transport *t = aap->mic;
++
++	if (t == NULL)
++		return;
++
++	aap->mic = NULL;
++	aap->streaming = false;
++	set_timer(aap, aap->mic_timer, 0);
++	if (emit)
++		emit_mic_changed(aap);
++
++	t->fd = -1;
++	t->device = NULL;
++	spa_bt_transport_free(t);
++}
++
++static void aap_close(struct spa_bt_aap *aap, bool emit)
++{
++	mic_free(aap, emit);
++
++	if (aap->io) {
++		/* closes the fd */
++		spa_loop_utils_destroy_source(aap->utils, aap->io);
++		aap->io = NULL;
++	}
++	aap->fd = -1;
++	aap->state = AAP_IDLE;
++	aap->timer_pending = false;
++	set_timer(aap, aap->timer, 0);
++}
++
++static void aap_schedule(struct spa_bt_aap *aap, uint64_t ms)
++{
++	if (aap->timer_pending)
++		return;
++	if (aap->tries >= MAX_CONNECT_TRIES) {
++		spa_log_info(aap->log, "%p: giving up on AAP after %d tries", aap, aap->tries);
++		return;
++	}
++	aap->timer_pending = true;
++	set_timer(aap, aap->timer, ms);
++}
++
++static void aap_fail(struct spa_bt_aap *aap, const char *why)
++{
++	spa_log_info(aap->log, "%p: AAP session to %s ended: %s", aap,
++			aap->device->address, why);
++	aap_close(aap, true);
++	if (aap_wanted(aap))
++		aap_schedule(aap, RETRY_DELAY_MS);
++}
++
++static void aap_io_event(void *data, int fd, uint32_t mask)
++{
++	struct spa_bt_aap *aap = data;
++	uint8_t buf[1024];
++	ssize_t res;
++
++	if (mask & (SPA_IO_ERR | SPA_IO_HUP)) {
++		aap_fail(aap, "socket error or hangup");
++		return;
++	}
++
++	if (aap->state == AAP_CONNECTING && (mask & SPA_IO_OUT)) {
++		int err = 0;
++		socklen_t len = sizeof(err);
++
++		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0) {
++			aap_fail(aap, "connect failed");
++			return;
++		}
++		spa_log_debug(aap->log, "%p: connected, handshake", aap);
++		spa_loop_utils_update_io(aap->utils, aap->io, SPA_IO_IN);
++		aap->state = AAP_HANDSHAKE;
++		aap_send(aap, pkt_handshake, sizeof(pkt_handshake));
++		return;
++	}
++
++	if (!(mask & SPA_IO_IN))
++		return;
++
++	/* Control traffic is not needed while idle: drain it */
++	while ((res = recv(fd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
++		if (aap->state == AAP_HANDSHAKE) {
++			aap->state = AAP_FEATURES;
++			set_timer(aap, aap->timer, FEATURES_DELAY_MS);
++		}
++	}
++	if (res == 0)
++		aap_fail(aap, "closed by remote");
++	else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
++		aap_fail(aap, "read error");
++}
++
++static int aap_connect(struct spa_bt_aap *aap)
++{
++	struct spa_bt_device *d = aap->device;
++	struct sockaddr_l2 addr;
++	int fd;
++
++	fd = socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, BTPROTO_L2CAP);
++	if (fd < 0)
++		return -errno;
++
++	spa_zero(addr);
++	addr.l2_family = AF_BLUETOOTH;
++	str2ba(d->adapter->address, &addr.l2_bdaddr);
++	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
++		goto fail;
++
++	spa_zero(addr);
++	addr.l2_family = AF_BLUETOOTH;
++	addr.l2_psm = htobs(AAP_PSM);
++	addr.l2_bdaddr_type = BDADDR_BREDR;
++	str2ba(d->address, &addr.l2_bdaddr);
++	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 && errno != EINPROGRESS)
++		goto fail;
++
++	aap->io = spa_loop_utils_add_io(aap->utils, fd, SPA_IO_OUT, true, aap_io_event, aap);
++	if (aap->io == NULL)
++		goto fail;
++	aap->fd = fd;
++	aap->state = AAP_CONNECTING;
++	set_timer(aap, aap->timer, SETUP_TIMEOUT_MS);
++	return 0;
++
++fail:
++	{
++		int res = -errno;
++		close(fd);
++		return res;
++	}
++}
++
++static void aap_timer_event(void *data, uint64_t expirations)
++{
++	struct spa_bt_aap *aap = data;
++	int res;
++
++	switch (aap->state) {
++	case AAP_IDLE:
++		aap->timer_pending = false;
++		if (!aap_wanted(aap))
++			return;
++		aap->tries++;
++		spa_log_info(aap->log, "%p: connecting AAP to %s (try %d)", aap,
++				aap->device->address, aap->tries);
++		if ((res = aap_connect(aap)) < 0) {
++			spa_log_info(aap->log, "%p: AAP connect failed: %s", aap, spa_strerror(res));
++			aap_schedule(aap, RETRY_DELAY_MS);
++		}
++		break;
++	case AAP_CONNECTING:
++	case AAP_HANDSHAKE:
++		aap_fail(aap, "setup timed out");
++		break;
++	case AAP_FEATURES:
++		aap_send(aap, pkt_features, sizeof(pkt_features));
++		aap_send(aap, pkt_notifications, sizeof(pkt_notifications));
++		if ((res = mic_create(aap)) < 0) {
++			aap_fail(aap, "cannot create mic transport");
++			return;
++		}
++		aap->state = AAP_READY;
++		aap->tries = 0;
++		spa_log_info(aap->log, "%p: AAP ready on %s, mic available", aap, aap->device->address);
++		emit_mic_changed(aap);
++		break;
++	case AAP_READY:
++		break;
++	}
++}
++
++bool spa_bt_aap_device_supported(struct spa_bt_device *device)
++{
++	size_t i;
++
++	if (device->vendor_id != APPLE_VENDOR_ID)
++		return false;
++	for (i = 0; i < SPA_N_ELEMENTS(mic_products); i++)
++		if (device->product_id == mic_products[i])
++			return true;
++	return false;
++}
++
++struct spa_bt_aap *spa_bt_aap_new(struct spa_bt_device *device, struct spa_log *log,
++		struct spa_loop_utils *utils, const struct spa_bt_aap_events *events, void *data)
++{
++	struct spa_bt_aap *aap;
++
++	spa_log_topic_init(log, &log_topic);
++
++	aap = calloc(1, sizeof(*aap));
++	if (aap == NULL)
++		return NULL;
++
++	aap->device = device;
++	aap->log = log;
++	aap->utils = utils;
++	aap->events = events;
++	aap->data = data;
++	aap->fd = -1;
++	aap->timer = spa_loop_utils_add_timer(utils, aap_timer_event, aap);
++	aap->mic_timer = spa_loop_utils_add_timer(utils, mic_timer_event, aap);
++	if (aap->timer == NULL || aap->mic_timer == NULL) {
++		spa_bt_aap_free(aap);
++		return NULL;
++	}
++	return aap;
++}
++
++void spa_bt_aap_free(struct spa_bt_aap *aap)
++{
++	if (aap == NULL)
++		return;
++
++	if (aap->timer)
++		aap_close(aap, false);
++	if (aap->timer)
++		spa_loop_utils_destroy_source(aap->utils, aap->timer);
++	if (aap->mic_timer)
++		spa_loop_utils_destroy_source(aap->utils, aap->mic_timer);
++	free(aap);
++}
++
++void spa_bt_aap_update(struct spa_bt_aap *aap)
++{
++	if (aap == NULL)
++		return;
++
++	if (!aap_wanted(aap)) {
++		if (aap->state != AAP_IDLE || aap->timer_pending)
++			aap_close(aap, true);
++		aap->tries = 0;
++		return;
++	}
++	if (aap->state == AAP_IDLE)
++		aap_schedule(aap, CONNECT_DELAY_MS);
++}
++
++struct spa_bt_transport *spa_bt_aap_get_mic(struct spa_bt_aap *aap)
++{
++	return aap ? aap->mic : NULL;
++}
+diff --git a/spa/plugins/bluez5/aap.h b/spa/plugins/bluez5/aap.h
+new file mode 100644
+index 0000000..7f8a77a
+--- /dev/null
++++ b/spa/plugins/bluez5/aap.h
+@@ -0,0 +1,48 @@
++/* Spa Bluez5 AirPods AAP microphone */
++/* SPDX-License-Identifier: MIT */
++
++#ifndef SPA_BLUEZ5_AAP_H_
++#define SPA_BLUEZ5_AAP_H_
++
++#include "config.h"
++
++#include <spa/support/log.h>
++#include <spa/support/loop.h>
++
++#include "defs.h"
++
++struct spa_bt_aap;
++
++struct spa_bt_aap_events {
++	/* The mic transport appeared or went away */
++	void (*mic_changed)(void *data);
++};
++
++#ifdef HAVE_BLUEZ_5_AAP
++
++bool spa_bt_aap_device_supported(struct spa_bt_device *device);
++
++struct spa_bt_aap *spa_bt_aap_new(struct spa_bt_device *device, struct spa_log *log,
++		struct spa_loop_utils *utils, const struct spa_bt_aap_events *events, void *data);
++
++/* Tears down without emitting events */
++void spa_bt_aap_free(struct spa_bt_aap *aap);
++
++/* Call when the device connection or its profiles change */
++void spa_bt_aap_update(struct spa_bt_aap *aap);
++
++/* A2DP duplex-style transport carrying the mic, NULL until the AAP session is ready */
++struct spa_bt_transport *spa_bt_aap_get_mic(struct spa_bt_aap *aap);
++
++#else
++
++static inline bool spa_bt_aap_device_supported(struct spa_bt_device *device) { return false; }
++static inline struct spa_bt_aap *spa_bt_aap_new(struct spa_bt_device *device, struct spa_log *log,
++		struct spa_loop_utils *utils, const struct spa_bt_aap_events *events, void *data) { return NULL; }
++static inline void spa_bt_aap_free(struct spa_bt_aap *aap) {}
++static inline void spa_bt_aap_update(struct spa_bt_aap *aap) {}
++static inline struct spa_bt_transport *spa_bt_aap_get_mic(struct spa_bt_aap *aap) { return NULL; }
++
++#endif
++
++#endif
+diff --git a/spa/plugins/bluez5/bluez5-device.c b/spa/plugins/bluez5/bluez5-device.c
+index 31ce88d..6238b47 100644
+--- a/spa/plugins/bluez5/bluez5-device.c
++++ b/spa/plugins/bluez5/bluez5-device.c
+@@ -35,6 +35,7 @@
+ 
+ #include "defs.h"
+ #include "media-codecs.h"
++#include "aap.h"
+ 
+ SPA_LOG_TOPIC_DEFINE_STATIC(log_topic, "spa.bluez5.device");
+ #undef SPA_LOG_TOPIC_DEFAULT
+@@ -158,6 +159,9 @@ struct impl {
+ 	struct spa_bt_device *bt_dev;
+ 	struct spa_hook bt_dev_listener;
+ 
++	struct spa_loop_utils *loop_utils;
++	struct spa_bt_aap *aap;
++
+ 	uint32_t profile;
+ 	unsigned int switching_codec:1;
+ 	unsigned int switching_codec_other:1;
+@@ -191,6 +195,17 @@ static void init_node(struct impl *this, struct node *node, uint32_t id)
+ 	}
+ }
+ 
++static struct spa_bt_transport *aap_mic(struct impl *this)
++{
++	return spa_bt_aap_get_mic(this->aap);
++}
++
++/* The mic lives in the A2DP profile, so only hide HSP/HFP while that exists */
++static bool aap_mic_active(struct impl *this)
++{
++	return aap_mic(this) && (this->bt_dev->connected_profiles & SPA_BT_PROFILE_A2DP_SINK);
++}
++
+ static bool profile_is_bap(enum device_profile profile)
+ {
+ 	switch (profile) {
+@@ -648,6 +663,11 @@ static void emit_node(struct impl *this, struct spa_bt_transport *t,
+ 		items[n_items] = SPA_DICT_ITEM_INIT("api.bluez5.a2dp-duplex", "true");
+ 		n_items++;
+ 	}
++	if (t == aap_mic(this)) {
++		/* A plain mic, not a duplex channel WirePlumber would hide behind a loopback */
++		items[n_items] = SPA_DICT_ITEM_INIT("bluez5.media-source-role", "input");
++		n_items++;
++	}
+ 	if (in_device_set) {
+ 		items[n_items] = SPA_DICT_ITEM_INIT("api.bluez5.set", this->device_set.path);
+ 		n_items++;
+@@ -1286,6 +1306,9 @@ static int emit_nodes(struct impl *this)
+ 				if (t->media_codec->duplex_codec) {
+ 					emit_node(this, t,
+ 						DEVICE_ID_SOURCE, SPA_NAME_API_BLUEZ5_A2DP_SOURCE, true);
++				} else if (aap_mic(this)) {
++					emit_node(this, aap_mic(this),
++						DEVICE_ID_SOURCE, SPA_NAME_API_BLUEZ5_A2DP_SOURCE, false);
+ 				}
+ 			}
+ 		}
+@@ -1628,6 +1651,8 @@ static void profiles_changed(void *userdata, uint32_t connected_change)
+ 			this->bt_dev->profiles, this->bt_dev->connected_profiles,
+ 			connected_change, this->switching_codec);
+ 
++	spa_bt_aap_update(this->aap);
++
+ 	if (this->switching_codec)
+ 		return;
+ 
+@@ -1725,6 +1750,8 @@ static void device_connected(void *userdata, bool connected)
+ 
+ 	spa_log_debug(this->log, "%p: connected: %d", this, connected);
+ 
++	spa_bt_aap_update(this->aap);
++
+ 	if (connected ^ (this->profile != DEVICE_PROFILE_OFF)) {
+ 		emit_remove_nodes(this);
+ 		set_initial_profile(this);
+@@ -1757,6 +1784,8 @@ static void device_destroy(void *userdata)
+ 	struct impl *this = userdata;
+ 
+ 	/* The device is being freed; it must not be dereferenced anymore. */
++	spa_bt_aap_free(this->aap);
++	this->aap = NULL;
+ 	spa_hook_remove(&this->bt_dev_listener);
+ 	this->bt_dev = NULL;
+ }
+@@ -1772,6 +1801,38 @@ static const struct spa_bt_device_events bt_dev_events = {
+ 	.destroy = device_destroy,
+ };
+ 
++static void aap_mic_changed(void *userdata)
++{
++	struct impl *this = userdata;
++
++	spa_log_info(this->log, "%p: AirPods mic %s", this,
++			aap_mic(this) ? "available" : "gone");
++
++	/* HSP/HFP is hidden while the AAP mic exists */
++	if (aap_mic_active(this) && this->profile == DEVICE_PROFILE_HSP_HFP) {
++		struct spa_bt_transport *t = find_transport(this, SPA_BT_PROFILE_A2DP_SINK);
++		if (t && t->media_codec &&
++				set_profile(this, DEVICE_PROFILE_A2DP, t->media_codec->id, false) == 0)
++			return;
++	}
++
++	if (this->profile == DEVICE_PROFILE_A2DP) {
++		emit_remove_nodes(this);
++		emit_nodes(this);
++	}
++
++	this->info.change_mask |= SPA_DEVICE_CHANGE_MASK_PARAMS;
++	this->params[IDX_Profile].flags ^= SPA_PARAM_INFO_SERIAL;
++	this->params[IDX_EnumProfile].flags ^= SPA_PARAM_INFO_SERIAL;
++	this->params[IDX_Route].flags ^= SPA_PARAM_INFO_SERIAL;
++	this->params[IDX_EnumRoute].flags ^= SPA_PARAM_INFO_SERIAL;
++	emit_info(this, false);
++}
++
++static const struct spa_bt_aap_events aap_events = {
++	.mic_changed = aap_mic_changed,
++};
++
+ static int impl_add_listener(void *object,
+ 			struct spa_hook *listener,
+ 			const struct spa_device_events *events,
+@@ -1823,6 +1884,8 @@ static uint32_t profile_direction_mask(struct impl *this, uint32_t index, enum s
+ 		media_codec = get_supported_media_codec(this, codec, NULL, device->connected_profiles);
+ 		if (media_codec && media_codec->duplex_codec)
+ 			have_input = true;
++		if (aap_mic_active(this))
++			have_input = true;
+ 		if (hfp_input_for_a2dp && (device->connected_profiles & SPA_BT_PROFILE_HEADSET_HEAD_UNIT))
+ 			have_input = true;
+ 		break;
+@@ -2116,7 +2179,10 @@ static struct spa_pod *build_profile(struct impl *this, struct spa_pod_builder *
+ 			if (prio != 0)
+ 				name = name_and_codec;
+ 
+-			if (profile == SPA_BT_PROFILE_A2DP_SINK && !media_codec->duplex_codec) {
++			if (profile == SPA_BT_PROFILE_A2DP_SINK && !media_codec->duplex_codec && aap_mic_active(this)) {
++				desc_and_codec = spa_aprintf(_("High Fidelity Playback & Microphone (A2DP Sink, codec %s)"),
++							     media_codec->description);
++			} else if (profile == SPA_BT_PROFILE_A2DP_SINK && !media_codec->duplex_codec) {
+ 				desc_and_codec = spa_aprintf(_("High Fidelity Playback (A2DP Sink, codec %s)"),
+ 							     media_codec->description);
+ 			} else {
+@@ -2135,7 +2201,9 @@ static struct spa_pod *build_profile(struct impl *this, struct spa_pod_builder *
+ 			priority = 128;
+ 		}
+ 
+-		if (this->autoswitch_routes && (device->connected_profiles & SPA_BT_PROFILE_HEADSET_HEAD_UNIT))
++		if (aap_mic_active(this))
++			n_source = 1;
++		else if (this->autoswitch_routes && (device->connected_profiles & SPA_BT_PROFILE_HEADSET_HEAD_UNIT))
+ 			n_source++;
+ 		break;
+ 	}
+@@ -2251,7 +2319,7 @@ static struct spa_pod *build_profile(struct impl *this, struct spa_pod_builder *
+ 		int prio;
+ 		const struct media_codec *media_codec = get_supported_media_codec(this, codec, &prio, profile);
+ 
+-		if (!profile)
++		if (!profile || aap_mic_active(this))
+ 			return NULL;
+ 
+ 		/* Only list codec profiles */
+@@ -2394,7 +2462,7 @@ static bool device_has_route(struct impl *this, uint32_t route)
+ 		found = found || profile_has_route(DEVICE_PROFILE_A2DP, route);
+ 	if (this->bt_dev->connected_profiles & SPA_BT_PROFILE_BAP_AUDIO)
+ 		found = found || profile_has_route(DEVICE_PROFILE_BAP, route);
+-	if (this->bt_dev->connected_profiles & SPA_BT_PROFILE_HEADSET_HEAD_UNIT)
++	if ((this->bt_dev->connected_profiles & SPA_BT_PROFILE_HEADSET_HEAD_UNIT) && !aap_mic_active(this))
+ 		found = found || profile_has_route(DEVICE_PROFILE_HSP_HFP, route);
+ 	if (this->bt_dev->connected_profiles & SPA_BT_PROFILE_ASHA_SINK)
+ 		found = found || profile_has_route(DEVICE_PROFILE_ASHA, route);
+@@ -2497,7 +2565,8 @@ static struct spa_pod *build_route(struct impl *this, struct spa_pod_builder *b,
+ 		if ((this->bt_dev->connected_profiles & SPA_BT_PROFILE_A2DP_SINK) &&
+ 				!(this->bt_dev->connected_profiles & SPA_BT_PROFILE_A2DP_SOURCE) &&
+ 				!(this->bt_dev->connected_profiles & SPA_BT_PROFILE_BAP_AUDIO) &&
+-				(this->bt_dev->connected_profiles & SPA_BT_PROFILE_HEADSET_HEAD_UNIT))
++				(this->bt_dev->connected_profiles & SPA_BT_PROFILE_HEADSET_HEAD_UNIT) &&
++				!aap_mic_active(this))
+ 			description = hfp_description;
+ 		break;
+ 	case ROUTE_OUTPUT:
+@@ -3311,6 +3380,9 @@ static int impl_clear(struct spa_handle *handle)
+ 
+ 	emit_remove_nodes(this);
+ 
++	spa_bt_aap_free(this->aap);
++	this->aap = NULL;
++
+ 	free(this->supported_codecs);
+ 	if (this->bt_dev) {
+ 		this->bt_dev->settings = NULL;
+@@ -3381,6 +3453,7 @@ impl_init(const struct spa_handle_factory *factory,
+ 	this = (struct impl *) handle;
+ 
+ 	this->log = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_Log);
++	this->loop_utils = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_LoopUtils);
+ 	_i18n = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_I18N);
+ 
+ 	spa_log_topic_init(this->log, &log_topic);
+@@ -3444,6 +3517,13 @@ impl_init(const struct spa_handle_factory *factory,
+ 
+ 	this->device_set.impl = this;
+ 
++	if (this->loop_utils && spa_bt_aap_device_supported(this->bt_dev) &&
++			!(info && (str = spa_dict_lookup(info, "bluez5.aap-mic")) && !spa_atob(str))) {
++		this->aap = spa_bt_aap_new(this->bt_dev, this->log, this->loop_utils,
++				&aap_events, this);
++		spa_bt_aap_update(this->aap);
++	}
++
+ 	set_initial_profile(this);
+ 
+ 	return 0;
+diff --git a/spa/plugins/bluez5/meson.build b/spa/plugins/bluez5/meson.build
+index 01c5f3a..b75d4de 100644
+--- a/spa/plugins/bluez5/meson.build
++++ b/spa/plugins/bluez5/meson.build
+@@ -69,6 +69,13 @@ if get_option('bluez5-codec-lc3').allowed() and lc3_dep.found()
+   bluez5_deps += lc3_dep
+ endif
+ 
++# AirPods AAP microphone, decoded with fdk-aac
++if fdk_aac_dep.found()
++  bluez5_deps += fdk_aac_dep
++  bluez5_sources += ['aap.c']
++  cdata.set('HAVE_BLUEZ_5_AAP', true)
++endif
++
+ # The library uses GObject, and cannot be unloaded
+ bluez5_link_args = [ '-Wl,-z', '-Wl,nodelete' ]
+ 

@@ -13,6 +13,8 @@
 
       environment.variables = {
         KWIN_DRM_PREFER_COLOR_DEPTH = "24";
+        # Temporary: log why login modesets fail (output stuck at ~1 Hz)
+        QT_LOGGING_RULES = "kwin_wayland_drm.debug=true";
       };
 
       # Enable the Plasma Desktop Environment.
